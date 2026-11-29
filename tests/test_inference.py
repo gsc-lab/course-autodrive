@@ -128,6 +128,18 @@ def _run_script(app, pad, deadline=3.0):
     assert not pad.script
 
 
+def _settle(app, deadline=2.0):
+    """방금 있었던 일(note)이 사진 한 줄에 실려 기록될 때까지 돌린다.
+
+    시간을 정해 두고 돌리면 그 안에 새 사진이 오지 않을 때가 있다. 그러면 그 일은 끝낼 때 '사진 없는 줄'로 따로 남아,
+    줄 수와 모드를 세는 검사가 흔들린다 (2026-11-30, 이 PC 에서 40번에 2번)."""
+    t_end = time.monotonic() + deadline
+    while app.drive_log._notes and time.monotonic() < t_end:
+        app._step(time.monotonic())
+        time.sleep(0.01)
+    assert not app.drive_log._notes
+
+
 def _finish(app):
     app.logic.state.quit = True
     app.close()
@@ -330,14 +342,43 @@ def test_asking_for_a_backend_that_is_not_installed_is_one_clear_line():
 # ---------------------------------------------------------------- 화면과 패드
 def test_display_shows_a_dot_while_loading_and_a_turning_bar_while_driving_itself():
     assert render(DisplayState(busy=True), True) == DOT
-    frames = [render(DisplayState(auto=True), True, True, ph) for ph in range(4)]
-    assert frames == SPIN and len({tuple(f) for f in frames}) == 4
+    frames = [render(DisplayState(auto=True, level=1, levels=3), True, True, ph) for ph in range(4)]
+    assert [f[2:] for f in frames] == SPIN and len({tuple(f) for f in frames}) == 4          # 아래 여섯 줄에서 막대가 돈다
+    assert all(f[0] == 0xE0 and f[1] == 0x00 for f in frames)                                # 윗줄은 속도 그래프, 그 아래는 빈 줄
     assert [spin_phase(t) for t in (0.0, 0.17, 0.34, 0.51, 0.67)] == [0, 1, 2, 3, 0]         # 1초에 여섯 장
     assert render(DisplayState(auto=True, error=True), True, True, 1) == CROSS               # 오류가 가장 우선
     assert render(DisplayState(auto=True, flash=True), True, True, 1) == FULL
     assert render(DisplayState(), True, True, 3) == RING                                     # 수동(대기)은 수집기와 같은 ○
-    # 모듈을 어느 방향으로 달아도 같은 움직임: 네 장을 90° 돌리면 다시 그 네 장이다
-    assert sorted(map(tuple, (rotate(f, 90) for f in SPIN))) == sorted(map(tuple, SPIN)) and rotate(DOT, 90) == DOT
+    # 속도 그래프가 없는 화면은 모듈을 어느 방향으로 달아도 같다
+    assert rotate(DOT, 90) == DOT and rotate(RING, 90) == RING and rotate(CROSS, 90) == CROSS
+
+
+def test_the_screen_shows_the_speed_level_in_autonomous_mode_and_briefly_after_a_change_in_manual_mode(tmp_path, monkeypatch):
+    monkeypatch.setattr(app_mod, "LEVEL_SHOW_SEC", 0.3)
+    app, pad, model = _app(tmp_path, monkeypatch)
+    _run(app, 0.05)
+    st = app.display.states[-1]
+    assert not st.auto and not st.show_level and (st.level, st.levels) == (1, 3)     # 수동 운전: 그래프 없이 ○
+
+    pad.push(E(K.LEVEL_STEP, 1))                                # 수동 운전 중에 D패드 ↑
+    _run_script(app, pad)
+    st = app.display.states[-1]
+    assert st.show_level and not st.auto and (st.level, st.levels) == (2, 3)         # 바꾼 단계를 잠깐 보여 준다
+    assert render(st, True)[0] == 0xF8                                               # 그래프 다섯 칸
+    _run(app, 0.5)
+    assert not app.display.states[-1].show_level and render(app.display.states[-1], True) == RING   # 다시 ○
+
+    pad.push(E(K.RECORD_TOGGLE))                                # ○: 자율주행
+    _run_script(app, pad)
+    st = app.display.states[-1]
+    assert st.auto and (st.level, st.levels) == (2, 3) and render(st, True)[0] == 0xF8      # 달리는 동안 늘 보인다
+    pad.push(E(K.LEVEL_STEP, 1))
+    _run_script(app, pad)
+    assert app.vehicle.state.speed == 60 and render(app.display.states[-1], True)[0] == 0xFF
+    pad.push(E(K.LEVEL_STEP, -1), E(K.LEVEL_STEP, -1))
+    _run_script(app, pad)
+    assert app.vehicle.state.speed == 30 and render(app.display.states[-1], True)[0] == 0xE0
+    _finish(app)
 
 
 def test_dpad_up_and_down_step_the_speed_level_and_mean_nothing_to_the_collector():
@@ -444,6 +485,7 @@ def test_autopilot_end_to_end_with_mocks(tmp_path, monkeypatch):
     pad.push(E(K.RECORD_TOGGLE))                                # ○: 정지
     _run(app, 0.05)
     assert not app.logic.auto and app.vehicle.state.speed == 0 and not app.display.states[-1].auto
+    _settle(app)                                                # '○ 로 껐다'가 사진 한 줄에 실릴 때까지
     _finish(app)
 
     assert model.closed and pad.closed and app.vehicle.calls[-1] == ("close",)

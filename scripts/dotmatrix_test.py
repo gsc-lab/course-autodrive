@@ -4,7 +4,8 @@
 
   uv run python scripts/dotmatrix_test.py              무늬 10개를 1초씩 (전체 켜기, 끄기, 화살표 4방향, 사각형, X, 테두리, 체크)
   uv run python scripts/dotmatrix_test.py status       프로그램이 그리는 상태 화면을 차례로 (○ 대기 → ● 촬영 중 → □ 번쩍임 →
-                                                       가운데 점 준비 중 → 도는 막대 자율주행 → X 오류)
+                                                       가운데 점 준비 중 → 자율주행 1·2·3단계 (윗줄 속도 그래프 + 도는 막대) →
+                                                       수동 운전 중 속도 단계 표시 → X 오류)
   uv run python scripts/dotmatrix_test.py stress [초]  무늬를 0.1초마다 계속 바꾼다 (기본 120초). 깨지는 점이 보이면 직결이 불안한 것
   uv run python scripts/dotmatrix_test.py off          화면 끄기
 """
@@ -47,7 +48,12 @@ def main(argv) -> int:
                       ("촬영 중 (● ↔ ○ 번갈아)", DisplayState(recording=True)),
                       ("□ 불량 표시 (전체 켜짐)", DisplayState(recording=True, flash=True)),
                       ("추론기: 준비 중, 모델을 여는 동안 (가운데 점 고정)", DisplayState(busy=True)),
-                      ("추론기: 자율주행 중 (막대가 돈다)", DisplayState(auto=True)),
+                      ("추론기: 자율주행 1/3 단계 (윗줄 그래프 3칸, 아래에서 막대가 돈다)",
+                       DisplayState(auto=True, level=1, levels=3)),
+                      ("추론기: 자율주행 2/3 단계 (윗줄 그래프 5칸)", DisplayState(auto=True, level=2, levels=3)),
+                      ("추론기: 자율주행 3/3 단계 (윗줄 그래프 8칸)", DisplayState(auto=True, level=3, levels=3)),
+                      ("추론기: 수동 운전 중에 속도 단계를 바꾼 직후 (윗줄 그래프, 아래에 작은 ○)",
+                       DisplayState(level=2, levels=3, show_level=True)),
                       ("패드 끊김·오류 (X 빠른 깜빡임)", DisplayState(error=True))]
             for name, st in scenes:
                 print(f">>> {name}", flush=True)
@@ -69,7 +75,8 @@ def main(argv) -> int:
             print(f">>> {name}", flush=True)
             chip.show(rows); time.sleep(1.0)
         chip.show(PATTERNS["stop"]); time.sleep(1.0)
-        print("완료. 화살표가 돌아가 보여도 고칠 것은 없다: 프로그램이 쓰는 화면(○ ● X, 도는 막대)은 돌리거나 뒤집어도 똑같다")
+        print("완료. 이 무늬는 모듈을 단 방향에 맞추지 않고 그대로 보낸 것이라 화살표가 돌아가 보일 수 있다. "
+              "프로그램이 그리는 화면은 status 로 확인한다")
         return 0
     except KeyboardInterrupt:
         return 130

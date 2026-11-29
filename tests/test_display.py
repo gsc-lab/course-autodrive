@@ -86,6 +86,38 @@ def test_create_display_falls_back_to_null(tmp_path):
     assert isinstance(create_display(cfg), NullDisplay)
 
 
+def test_autonomous_screen_has_a_speed_graph_above_a_turning_bar():
+    from common.display.glyphs import SMALL_RING, SPIN, gauge_columns
+    assert [gauge_columns(k, 3) for k in (1, 2, 3)] == [3, 5, 8]          # 기본 세 단계: 3칸, 5칸, 8칸
+    for n in range(1, 21):                                                # 단계가 오르면 줄지 않고, 가장 빠른 단계는 가득
+        cols = [gauge_columns(k, n) for k in range(1, n + 1)]
+        assert cols == sorted(cols) and cols[0] >= 1 and cols[-1] == 8
+        if n <= 8:
+            assert len(set(cols)) == n                                    # 여덟 단계까지는 단계마다 길이가 다르다
+    assert gauge_columns(0, 3) == 0 and gauge_columns(2, 0) == 0 and gauge_columns(9, 3) == 8
+
+    seen = set()
+    for phase in range(4):
+        rows = render(_st(auto=True, level=1, levels=3), True, True, phase)
+        assert len(rows) == 8 and rows[0] == 0xE0 and rows[1] == 0x00     # 윗줄 왼쪽부터 세 칸, 그 아래는 늘 빈 줄
+        assert rows[2:] == SPIN[phase] and all(r & 0x81 == 0 for r in rows[2:])   # 막대는 아래 6×6 안에서만 돈다
+        seen.add(tuple(rows))
+    assert len(seen) == 4
+    lit = [sum(bin(r).count("1") for r in f) for f in SPIN]
+    assert max(lit) - min(lit) <= 4                                       # 도는 동안 밝기가 크게 출렁이지 않는다
+    assert render(_st(auto=True, level=2, levels=3), True)[0] == 0xF8 and render(_st(auto=True, level=3, levels=3), True)[0] == 0xFF
+    assert render(_st(auto=True), True, True, 0) == [0x00, 0x00] + SPIN[0]         # 단계를 모르면 그래프 없이 막대만
+    assert render(_st(auto=True, level=3, levels=3), True) != FULL                 # □ 의 전체 켜짐과 구분된다
+    assert render(_st(auto=True, level=3, levels=3, flash=True), True) == FULL
+    assert render(_st(auto=True, level=3, levels=3, error=True), True, True) == CROSS
+
+    # 수동 운전 중에 속도 단계를 바꾼 직후: 같은 그래프, 아래에는 돌지 않는 작은 ○
+    shown = render(_st(level=2, levels=3, show_level=True), True, True, 1)
+    assert shown == [0xF8, 0x00] + SMALL_RING and shown == render(_st(level=2, levels=3, show_level=True), False, True, 3)
+    assert render(_st(level=2, levels=3), True) == RING                   # 그 순간이 지나면 다시 큰 ○
+    assert render(_st(recording=True, level=2, levels=3), True) == DISC   # 수집기의 화면은 그대로다
+
+
 def test_display_config_validation(tmp_path):
     import yaml
     base = config_snapshot(load_config(DEFAULT_CONFIG_PATH))

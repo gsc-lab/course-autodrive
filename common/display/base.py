@@ -11,6 +11,9 @@ class DisplayState:
     flash: bool = False         # □ 불량 표시를 누른 직후 잠깐 True (화면 전체가 한 번 번쩍인다)
     auto: bool = False          # 자율주행 중 (추론기)
     busy: bool = False          # 준비 중: 모델을 여는 동안 (추론기. 처음에는 엔진을 만드느라 수십 초가 걸린다)
+    level: int = 0              # 자율주행 속도 단계 (1 부터. 0 = 그래프 없음) (추론기)
+    levels: int = 0             # 속도 단계의 수 (추론기)
+    show_level: bool = False    # 수동 운전 중에 속도 단계를 바꾼 직후 잠깐 True (추론기)
 
 
 class Display:

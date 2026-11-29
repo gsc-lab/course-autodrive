@@ -31,6 +31,7 @@ from inference.state import AutoLogic
 log = logging.getLogger("inference")
 
 MARK_FLASH_SEC = 0.3        # □ 를 누르면 도트 매트릭스 전체가 이만큼 켜진다
+LEVEL_SHOW_SEC = 1.0        # 수동 운전 중에 속도 단계를 바꾸면 도트 매트릭스에 이만큼 보여 준다 (자율주행 중에는 늘 보인다)
 LOG_FLUSH_SEC = 1.0         # 기록 파일을 디스크로 내보내는 주기
 LOG_PENDING_MAX = 3000      # 아직 쓰지 못한 줄이 이만큼 밀리면 새 줄을 버린다 (초당 30줄이면 100초 분량)
 LOG_CLOSE_SEC = 5.0         # 끝낼 때 밀린 줄을 마저 쓰도록 기다리는 시간
@@ -149,6 +150,7 @@ class Autopilot(DriveApp):
         self.first: Optional[Prediction] = None     # 시작할 때 한 번 돌려 본 예측 (점검 보고용)
         self._frame_t: Optional[float] = None       # 가장 최근에 예측한 사진의 시각
         self._drop_warned = False                   # '디스크가 느려 기록을 버린다'는 경고는 한 번만
+        self._level_until = 0.0                     # 수동 운전 중에 속도 단계를 보여 주는 마감 시각
         super().__init__(cfg, mock=mock, input_override=input_override, skip_checks=skip_checks, check_only=check_only)
 
     # ------------------------------------------------------------------ 시작
@@ -227,6 +229,8 @@ class Autopilot(DriveApp):
             self._flash_until = now + MARK_FLASH_SEC
             self._note("mark")
         for kind, code, text in logic.changes:
+            if kind == "level":
+                self._level_until = now + LEVEL_SHOW_SEC
             log.info("%s", text)
             self._note(f"{kind} {code}")      # 기록(CSV)에는 영문 코드만: Excel 로 열어도 깨지지 않고 이유별로 세기 쉽다
             # 화면에는 한 줄씩 따로 남긴다 (상태줄은 그 아래에 다시 그려진다). 상태줄 끝에 붙이면 80칸 터미널에서 잘려,
@@ -239,7 +243,9 @@ class Autopilot(DriveApp):
         if self._status_due(now):
             self.input.set_status(STATUS_ERROR if st.error else (STATUS_AUTO if logic.auto else STATUS_IDLE))
             self._print_status(now)
-        self._show(DisplayState(auto=logic.auto, error=bool(st.error), flash=now < self._flash_until), now)
+        self._show(DisplayState(auto=logic.auto, error=bool(st.error), flash=now < self._flash_until,
+                                level=logic.level + 1, levels=len(logic.speeds),
+                                show_level=now < self._level_until), now)
 
     def _predict(self, now: float) -> None:
         """새 사진이 왔으면 예측한다. 모델이 실패하면 차를 세우고 끝낸다 (그 값으로 몰면 안 된다)."""
