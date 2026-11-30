@@ -963,3 +963,270 @@ def test_closing_a_drive_log_on_a_stuck_disk_gives_up_instead_of_hanging(tmp_pat
         assert time.perf_counter() - t0 < 1.0
     assert "예측 기록을 끝까지 쓰지 못했습니다" in caplog.text
     disk.release()
+
+
+# ---------------------------------------------------------------- 주행 기록 폴더 (drive.csv + drive_meta.json + frames/)
+def _fast_frames(cfg):
+    cfg.inference.frame_interval_sec = 0.05
+
+
+def _frame_rows(rows):
+    return [r for r in rows if r["frame"]]
+
+
+def test_a_drive_leaves_a_folder_with_rows_run_info_and_photos(tmp_path, monkeypatch):
+    import cv2
+    from common.filename import try_parse_frame_name
+    app, pad, model = _app(tmp_path, monkeypatch, edit=_fast_frames)
+    dl = app.drive_log
+    folder = dl.folder
+    assert folder.parent == tmp_path / "dataset" / "drives" and folder.name.endswith("_tiny_model")
+    assert dl.path == folder / "drive.csv" and (folder / "frames").is_dir()
+    started = json.loads((folder / "drive_meta.json").read_text(encoding="utf-8"))      # 시작할 때 이미 있다
+    assert started["kind"] == "drive" and started["ended_at"] is None and started["rows"] is None      # 끝낼 때 채운다
+
+    _run(app, 0.15)                                             # 수동, 서 있음: 줄은 쌓이지만 사진은 남기지 않는다
+    pad.push(E(K.RECORD_TOGGLE))                                # ○: 자율주행 (앞으로 30 %)
+    _run(app, 0.5)
+    pad.push(E(K.RECORD_TOGGLE))                                # ○: 정지
+    _run_script(app, pad)
+    _settle(app)
+    _run(app, 0.15)                                             # 선 뒤에는 다시 남기지 않는다
+    rows_expected, bundle = dl.rows, app.bundle
+    _finish(app)
+
+    rows = _rows_of(folder)
+    assert len(rows) == rows_expected and list(rows[0])[-2:] == ["note", "frame"]       # 새 열은 끝에 붙는다
+    kept = _frame_rows(rows)
+    assert len(kept) >= 4 and all(r["mode"] == "auto" and int(r["speed"]) > 0 for r in kept)
+    assert all(not r["frame"] for r in rows if r["speed"] == "0")                       # 서 있는 동안의 사진은 없다
+    names = [r["frame"] for r in kept]
+    assert sorted(p.name for p in (folder / "frames").iterdir()) == sorted(names) and len(set(names)) == len(names)
+    for name in names:
+        data = (folder / "frames" / name).read_bytes()
+        assert data[:2] == b"\xff\xd8" and data[-2:] == b"\xff\xd9"                      # 온전한 JPEG
+        assert try_parse_frame_name(name) is None           # 수집기의 사진 이름이 아니다: 가공 프로그램이 학습용으로 읽지 않는다
+    img = cv2.imdecode(np.frombuffer((folder / "frames" / names[0]).read_bytes(), np.uint8), cv2.IMREAD_COLOR)
+    assert img.shape == (480, 640, 3)
+    gaps = [float(b["t_mono"]) - float(a["t_mono"]) for a, b in zip(kept, kept[1:])]
+    assert min(gaps) >= 0.05 - 1e-6                             # 정해 둔 간격보다 촘촘하지 않다
+    assert app.drive_log.path.read_bytes().isascii()
+
+    meta = json.loads((folder / "drive_meta.json").read_text(encoding="utf-8"))
+    assert meta["schema_version"] == app_mod.DRIVE_SCHEMA_VERSION and meta["kind"] == "drive" and meta["drive"] == folder.name
+    assert meta["ended_at"] and meta["rows"] == len(rows) and meta["frames_saved"] == len(names) and meta["frames_dropped"] == 0
+    assert meta["model"]["run_id"] == "tiny_model" and meta["model"]["onnx_sha256"] == bundle.onnx_sha256
+    assert meta["model"]["classes"] == [30, 60, 90, 120, 150] and meta["auto_speeds"] == [30, 45, 60]
+    assert meta["frame_interval_sec"] == 0.05 and meta["tool"]["name"] == "inference" and meta["mock"] is True
+    assert meta["config"]["steering"]["classes"] == [30, 60, 90, 120, 150]
+    assert meta["summary"] == {"auto_starts": 1, "takeovers": 0, "predictions": len(rows), "loop_stalls": 0}
+
+
+def _rows_of(folder):
+    with open(folder / "drive.csv", newline="", encoding="utf-8") as f:
+        return list(csv.DictReader(f))
+
+
+def test_marking_keeps_the_photo_of_that_moment_even_when_the_car_stands(tmp_path, monkeypatch):
+    app, pad, _ = _app(tmp_path, monkeypatch)
+    _run(app, 0.1)
+    pad.push(E(K.MARK))                                         # □: 서 있는 채로
+    _run_script(app, pad)
+    _settle(app)
+    _run(app, 0.1)
+    folder = app.drive_log.folder
+    _finish(app)
+    rows = _rows_of(folder)
+    marked = [r for r in rows if "mark" in r["note"]]
+    assert len(marked) == 1 and marked[0]["frame"] and marked[0]["speed"] == "0"        # 표시한 줄에 사진이 붙는다
+    assert [r["frame"] for r in _frame_rows(rows)] == [marked[0]["frame"]]              # 그 한 장뿐이다
+    assert (folder / "frames" / marked[0]["frame"]).stat().st_size > 1000
+
+
+def test_no_photos_while_reversing_and_none_at_all_when_the_interval_is_zero(tmp_path, monkeypatch):
+    app, pad, _ = _app(tmp_path, monkeypatch, edit=_fast_frames)
+    pad.push(E(K.REVERSE_AXIS, 1.0))                            # L2: 후진
+    _run(app, 0.3)
+    assert app.vehicle.state.speed > 0 and app.vehicle.state.direction != FORWARD
+    pad.push(E(K.REVERSE_AXIS, 0.0), E(K.THROTTLE_AXIS, 1.0))   # R2: 수동으로 전진
+    _run(app, 0.3)
+    folder = app.drive_log.folder
+    _finish(app)
+    kept = _frame_rows(_rows_of(folder))
+    assert kept and all(r["mode"] == "manual" and int(r["speed"]) == 60 for r in kept)  # 수동 전진의 사진만 있다
+
+    def no_frames(cfg):
+        cfg.inference.frame_interval_sec = 0
+    app, pad, _ = _app(tmp_path, monkeypatch, edit=no_frames)
+    pad.push(E(K.RECORD_TOGGLE), E(K.MARK))
+    _run(app, 0.3)
+    folder = app.drive_log.folder
+    assert app.logic.auto
+    _finish(app)
+    rows = _rows_of(folder)
+    assert len(rows) > 5 and not _frame_rows(rows) and not (folder / "frames").exists()
+    assert json.loads((folder / "drive_meta.json").read_text(encoding="utf-8"))["frame_interval_sec"] == 0
+
+
+def test_two_drives_started_in_the_same_second_get_folders_of_their_own(tmp_path):
+    a = app_mod.DriveLog(tmp_path, "run", [30, 90, 150])
+    b = app_mod.DriveLog(tmp_path, "run", [30, 90, 150])
+    assert a.folder != b.folder and a.folder.is_dir() and b.folder.is_dir()
+    assert a.close() and b.close()
+    assert (a.folder / "drive_meta.json").is_file() and (b.folder / "drive.csv").is_file()
+
+
+def test_photos_are_dropped_when_the_disk_is_stuck_and_the_car_keeps_driving(tmp_path, monkeypatch, caplog):
+    from test_bgio import StuckDisk
+    monkeypatch.setattr(app_mod, "FRAME_PENDING_MAX", 3)
+    app, pad, _ = _app(tmp_path, monkeypatch, edit=_fast_frames)
+    dl = app.drive_log
+    disk = StuckDisk()
+    monkeypatch.setattr(dl, "_write_frame", disk.hold(dl._write_frame))
+    pad.push(E(K.RECORD_TOGGLE))
+    steps = []
+    with caplog.at_level("WARNING", logger="inference"):
+        t_end = time.monotonic() + 0.8
+        while time.monotonic() < t_end:                         # 디스크가 사진 한 장을 붙잡고 있는 동안
+            steps.append(time.monotonic())
+            app._step(steps[-1])
+            time.sleep(0.01)
+        assert disk.entered.is_set() and app.logic.auto and app.vehicle.state.speed == 30
+        assert dl.frames_dropped > 0 and dl._frames_waiting == 3 and app.drive_log is dl      # 기록은 그만두지 않는다
+        assert max(b - a for a, b in zip(steps, steps[1:])) < 0.2                           # 주 루프는 밀리지 않았다
+        pad.push(E(K.THROTTLE_AXIS, 1.0))                       # 사람이 넘겨받는다: 조종도 그대로다
+        _run_script(app, pad)
+        assert not app.logic.auto and app.vehicle.state.speed == 60
+    assert caplog.text.count("디스크가 느려 주행 사진의 일부를 버리고 있습니다") == 1
+    assert dl.dropped == 0                                      # 버린 것은 사진이지 줄이 아니다
+    disk.release()
+    assert dl._io.flush(5)
+    _settle(app)                                                # 'R2 로 넘겨받았다'가 사진 한 줄에 실릴 때까지
+    folder, dropped = dl.folder, dl.frames_dropped
+    _finish(app)
+    rows = _rows_of(folder)
+    names = [r["frame"] for r in _frame_rows(rows)]
+    assert len(rows) == dl.rows and sorted(p.name for p in (folder / "frames").iterdir()) == sorted(names)
+    meta = json.loads((folder / "drive_meta.json").read_text(encoding="utf-8"))
+    assert meta["frames_saved"] == len(names) and meta["frames_dropped"] == dropped > 0 and meta["rows_dropped"] == 0
+
+
+def test_a_photo_that_cannot_be_written_ends_the_record_but_not_the_drive(tmp_path, monkeypatch, caplog):
+    app, pad, _ = _app(tmp_path, monkeypatch, pad=Scripted([E(K.RECORD_TOGGLE)]), edit=_fast_frames)
+
+    def full(name, data):
+        raise OSError(28, "No space left on device")
+    monkeypatch.setattr(app.drive_log, "_write_frame", full)
+    with caplog.at_level("WARNING", logger="inference"):
+        _run(app, 0.4)
+    assert app.drive_log is None and "기록을 그만둡니다" in caplog.text and "No space left" in caplog.text
+    assert app.logic.auto and app.vehicle.state.speed == 30 and not app.logic.state.quit and not app.logic.state.error
+    _finish(app)
+
+
+def test_the_record_is_confirmed_on_disk_while_driving(tmp_path, monkeypatch):
+    synced = []
+    real = app_mod.os.fsync
+
+    def fsync(fd):
+        real(fd)
+        synced.append(fd)                                       # 끝난 확정만 센다
+    monkeypatch.setattr(app_mod.os, "fsync", fsync)
+    monkeypatch.setattr(app_mod, "LOG_FLUSH_SEC", 0.05)
+    monkeypatch.setattr(app_mod, "LOG_SYNC_SEC", 0.05)
+    app, pad, _ = _app(tmp_path, monkeypatch, pad=Scripted([E(K.RECORD_TOGGLE)]), edit=_fast_frames)
+    dl = app.drive_log
+    t_end = time.monotonic() + 15.0             # 시간을 정해 두고 세지 않는다: SD 카드에서는 확정 한 번이 0.5초를 넘기도 한다
+    while len(synced) < 3 and time.monotonic() < t_end:
+        app._step(time.monotonic())
+        time.sleep(0.01)
+    during = len(synced)
+    assert during >= 3 and app.logic.auto and dl.frames >= 1    # 달리는 동안에 확정했다 (끝낼 때만이 아니다)
+    _finish(app)
+    assert len(synced) > during and len(synced) >= dl.frames + 2            # 사진마다 한 번, 기록 파일은 여러 번
+
+
+def test_frame_interval_setting_is_checked(tmp_path):
+    from common.config import ConfigError
+    text = DEFAULT_CONFIG_PATH.read_text(encoding="utf-8")
+    for value, ok in (("0", True), ("0.5", True), ("0.05", True), ("10", True),
+                      ("0.01", False), ("-1", False), ("11", False), ("빠르게", False)):
+        p = tmp_path / f"c_{value}.yaml"
+        p.write_text(text + f"\ninference:\n  frame_interval_sec: {value}\n", encoding="utf-8")
+        if ok:
+            assert load_config(p, program="inference").inference.frame_interval_sec == float(value)
+        else:
+            with pytest.raises(ConfigError, match="frame_interval_sec"):
+                load_config(p, program="inference")
+    load_config(tmp_path / "c_11.yaml", program="collector")    # 수집기는 이 값을 보지 않는다: 차의 다른 프로그램을 멈추지 않는다
+    assert load_config(DEFAULT_CONFIG_PATH).inference.frame_interval_sec == 0.2
+
+
+def test_photos_refused_by_a_full_queue_are_not_counted_as_dropped_rows(tmp_path, monkeypatch):
+    from test_bgio import StuckDisk
+    monkeypatch.setattr(app_mod, "LOG_PENDING_MAX", 5)
+    app, pad, _ = _app(tmp_path, monkeypatch, pad=Scripted([E(K.RECORD_TOGGLE)]), edit=_fast_frames)
+    dl = app.drive_log
+    disk = StuckDisk()
+    monkeypatch.setattr(dl, "_write", disk.hold(dl._write))      # 줄 쓰기가 붙잡혀, 쓰는 줄(queue)이 줄로 가득 찬다
+    refused, real_row = [], dl.row
+
+    def row(*a, **k):
+        kept = real_row(*a, **k)
+        refused.append(not kept)
+        return kept
+    monkeypatch.setattr(dl, "row", row)
+    _run(app, 0.5)
+    assert app.logic.auto and sum(refused) > 0 and dl.frames_dropped > 0
+    assert dl.dropped == sum(refused)                           # 버린 줄 수에 버린 사진이 섞이지 않는다
+    disk.release()
+    assert dl._io.flush(5)
+    _finish(app)
+
+
+def test_a_slow_disk_confirmation_does_not_hold_back_rows_and_photos(tmp_path, monkeypatch):
+    """2026-11-30 보드: 확정(fsync)을 쓰는 스레드가 하던 때, SD 카드가 바쁘면 사진이 6초씩 빠지고 끝낼 때 줄을 잃었다."""
+    from test_bgio import StuckDisk
+    monkeypatch.setattr(app_mod, "LOG_SYNC_SEC", 0.05)
+    monkeypatch.setattr(app_mod, "LOG_FLUSH_SEC", 0.05)         # 줄을 바로바로 파일로 내보내게 (기본은 1초마다)
+    app, pad, _ = _app(tmp_path, monkeypatch, pad=Scripted([E(K.RECORD_TOGGLE)]), edit=_fast_frames)
+    dl = app.drive_log
+    disk = StuckDisk()
+    monkeypatch.setattr(dl, "_sync", disk.hold(dl._sync))        # 확정이 붙잡혀 돌아오지 않는다
+    _run(app, 0.5)
+    assert disk.entered.is_set() and app.logic.auto
+    assert dl._io.flush(2)                                      # 그래도 맡긴 줄과 사진은 모두 쓰였다
+    on_disk = len(list((dl.folder / "frames").iterdir()))
+    assert on_disk == dl.frames >= 4 and dl.frames_dropped == 0 and dl._frames_waiting == 0
+    assert len(_rows_of(dl.folder)) >= dl.rows - 5 > 10         # 줄도 (내보내기 직전의 몇 줄만 아직이다)
+    disk.release()
+    _settle(app)
+    folder = dl.folder
+    _finish(app)
+    assert len(_rows_of(folder)) == dl.rows and json.loads((folder / "drive_meta.json").read_text(encoding="utf-8"))["ended_at"]
+
+
+def test_the_main_loop_keeps_its_pace_when_screen_output_goes_to_a_file_that_does_not_answer(tmp_path, monkeypatch, caplog):
+    """출력을 파일로 돌려 실행하면 상태줄을 쓰는 것이 디스크에 쓰는 일이 된다. 2026-11-30 보드에서 테스트 도구가 출력을 파일로
+    받는 동안 주 루프가 _safe_write 에서 1.0초 멈춰 감시 스레드가 차를 세웠다 (app.run() 이 2 로 끝났다)."""
+    from test_bgio import StuckDisk
+    disk = StuckDisk()
+    monkeypatch.setattr(drive_mod, "_is_regular_file", lambda fd: True)
+    monkeypatch.setattr(drive_mod.os, "write", disk.hold(lambda fd, data: len(data)))
+    app, pad, _ = _app(tmp_path, monkeypatch, pad=Scripted([E(K.RECORD_TOGGLE)]))
+    steps, state, real_step = [], {}, app._step
+
+    def step(now):
+        steps.append(now)
+        if now - steps[0] > 0.8:
+            state["at_end"] = (app.logic.auto, app.vehicle.state.speed)
+            app.logic.state.quit = True
+        real_step(now)
+    monkeypatch.setattr(app, "_step", step)
+    with caplog.at_level("WARNING"):
+        assert app.run() == 0                                   # 감시 스레드의 비상 정지(2)가 아니다
+    assert disk.entered.is_set() and state["at_end"] == (True, 30)      # 화면에 쓰지 못하는 동안에도 자율주행은 조종되고 있었다
+    assert app.slow_steps == 0 and "주 루프가" not in caplog.text
+    assert max(b - a for a, b in zip(steps, steps[1:])) < 0.25 and len(steps) > 25
+    disk.release()
+    assert drive_mod.flush_console(5)

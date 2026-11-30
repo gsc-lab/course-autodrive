@@ -54,6 +54,7 @@ def test_watchdog_stops_the_motor_before_it_logs(tmp_path, monkeypatch):
 
 def test_screen_log_handler_drops_lines_instead_of_blocking(monkeypatch):
     written = []
+    monkeypatch.setattr(drive_mod, "_is_regular_file", lambda fd: False)     # 화면이 터미널일 때 (테스트 도구는 파일로 받는다)
     monkeypatch.setattr(drive_mod, "_fd_writable", lambda fd: False)
     monkeypatch.setattr(app_mod.os, "write", lambda fd, data: written.append(data))
     h = app_mod.DroppingStderrHandler()
@@ -74,14 +75,57 @@ def test_screen_log_starts_on_a_clean_line_when_the_screen_is_a_terminal(monkeyp
     '… 자율주행 속도 1/3 (30%)2026-11-24 18:26:54 WARNING …'). 줄 맨 앞으로 가서 그 줄을 지우고 쓴다."""
     written = []
     record = lambda n: logging.LogRecord("x", logging.WARNING, __file__, 1, "경고 %d", (n,), None)
+    monkeypatch.setattr(drive_mod, "_is_regular_file", lambda fd: False)
     monkeypatch.setattr(drive_mod, "_fd_writable", lambda fd: True)
     monkeypatch.setattr(drive_mod.os, "write", lambda fd, data: written.append(data))
     monkeypatch.setattr(drive_mod.os, "isatty", lambda fd: True)
     app_mod.DroppingStderrHandler().emit(record(1))
     assert written[-1] == "\r\x1b[K경고 1\r\n".encode()
-    monkeypatch.setattr(drive_mod.os, "isatty", lambda fd: False)      # 파일로 받을 때는 글자 그대로
+    monkeypatch.setattr(drive_mod.os, "isatty", lambda fd: False)      # 터미널이 아니면 (파이프 등) 글자 그대로
     app_mod.DroppingStderrHandler().emit(record(2))
     assert written[-1] == "경고 2\n".encode()
+
+
+def test_screen_output_that_goes_to_a_file_never_holds_the_caller(monkeypatch):
+    """출력을 파일로 돌려 실행하면(> out.txt, nohup) 상태줄 한 줄을 쓰는 것이 SD 카드에 쓰는 일이 된다.
+    2026-11-30 보드에서 주 루프가 _safe_write 안에서 1.0초 멈춰 감시 스레드가 비상 정지를 했다."""
+    from test_bgio import StuckDisk
+    disk, written = StuckDisk(), []
+    monkeypatch.setattr(drive_mod, "_is_regular_file", lambda fd: True)
+    monkeypatch.setattr(drive_mod, "_fd_writable", lambda fd: True)
+    monkeypatch.setattr(drive_mod.os, "write", disk.hold(lambda fd, data: written.append(data)))
+    handler = app_mod.DroppingStderrHandler()
+    t0 = time.perf_counter()
+    drive_mod._safe_write("상태 1")
+    handler.emit(logging.LogRecord("x", logging.WARNING, __file__, 1, "경고", (), None))
+    drive_mod._safe_write("상태 2")
+    assert time.perf_counter() - t0 < 0.1 and disk.entered.wait(2)       # 디스크가 붙잡고 있어도 바로 돌아온다
+    assert written == [] and drive_mod.flush_console(0.2) is False       # 끝낼 때의 기다림도 정해 둔 시간까지만
+    disk.release()
+    assert drive_mod.flush_console(5)
+    assert written == ["상태 1".encode(), "경고\n".encode(), "상태 2".encode()]       # 맡긴 순서 그대로, 하나도 잃지 않고
+
+    def gone(fd, data):
+        raise OSError("EBADF")
+    monkeypatch.setattr(drive_mod.os, "write", gone)                     # 그 사이 파일이 닫혔다
+    drive_mod._safe_write("x")
+    assert drive_mod.flush_console(5)
+    monkeypatch.setattr(drive_mod.os, "write", lambda fd, data: written.append(data))
+    drive_mod._safe_write("상태 3")
+    assert drive_mod.flush_console(5) and written[-1] == "상태 3".encode()            # 그 뒤의 출력은 계속 나온다
+
+
+def test_screen_output_to_a_file_is_bounded_when_the_disk_does_not_answer(monkeypatch):
+    from test_bgio import StuckDisk
+    disk, written = StuckDisk(), []
+    monkeypatch.setattr(drive_mod, "_is_regular_file", lambda fd: True)
+    monkeypatch.setattr(drive_mod._FileConsole, "MAX_PENDING", 5)
+    monkeypatch.setattr(drive_mod.os, "write", disk.hold(lambda fd, data: written.append(data)))
+    for i in range(200):                                                 # 상태줄을 40초 동안 쓴 분량
+        drive_mod._safe_write(f"{i}")
+    assert disk.entered.wait(2) and drive_mod._file_console._q.qsize() <= 5          # 밀린 것이 끝없이 쌓이지 않는다
+    disk.release()
+    assert drive_mod.flush_console(5) and 1 <= len(written) <= 7 and written[0] == b"0"
 
 
 def test_a_long_main_loop_cycle_is_reported_with_where_it_was(tmp_path, monkeypatch, caplog):

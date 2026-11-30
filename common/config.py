@@ -263,7 +263,8 @@ class InferenceConfig:
     max_frame_age_sec: float = 0.3  # 이보다 오래된 사진의 예측으로는 달리지 않는다 (자율주행을 끄고 선다)
     speed_level: int = 0            # 자율주행의 처음 속도 단계: throttle.levels 의 번호 (0 = 가장 느림). D패드 ↑↓ 로 바꾼다
     precision: str = "fp32"         # TensorRT 엔진의 정밀도: fp32 | fp16 (이 크기의 모델은 fp16 이 거의 빨라지지 않는다)
-    log: bool = True                # 사진마다의 예측을 dataset/drives/ 에 CSV 로 남긴다
+    log: bool = True                # 주행마다 dataset/drives/ 에 기록 폴더를 남긴다 (사진마다의 예측 CSV, 주행 정보, 사진)
+    frame_interval_sec: float = 0.2  # 기록 폴더에 주행 중 사진을 남기는 간격(초). 앞으로 달리는 동안과 □ 를 누른 순간만. 0 = 남기지 않음
 
 
 @dataclass
@@ -511,6 +512,8 @@ def _check_inference(cfg: Config) -> None:
         raise ConfigError(f"inference.max_frame_age_sec 는 0.05~2 초여야 합니다: {i.max_frame_age_sec:g}")
     if i.speed_level < 0:
         raise ConfigError(f"inference.speed_level 은 0 이상이어야 합니다: {i.speed_level}")
+    if i.frame_interval_sec != 0 and not (0.05 <= i.frame_interval_sec <= 10.0):
+        raise ConfigError(f"inference.frame_interval_sec 는 0(사진을 남기지 않음) 또는 0.05~10 초여야 합니다: {i.frame_interval_sec:g}")
 
 
 # 절 이름 → 그 절의 값 범위 검사. 여기에 없는 절(camera, safety)은 자료형만 본다 (_coerce).

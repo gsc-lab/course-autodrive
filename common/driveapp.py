@@ -4,7 +4,8 @@
 
 안전장치는 이 파일 한 곳에 있고 두 프로그램이 그대로 물려받는다 (2026-11-10, 2026-11-17 에 넣은 것들):
   - 화면 출력은 절대 멈추지 않는다 (_safe_write, DroppingStderrHandler). 끊긴 채 매달린 SSH 에 쓰다 주 루프가 서면
-    PCA9685 는 마지막 명령을 유지해 차가 계속 달린다.
+    PCA9685 는 마지막 명령을 유지해 차가 계속 달린다. 출력을 파일로 돌려 실행했을 때는 그 쓰기를 뒤의 스레드가 한다
+    (_FileConsole): 화면에 쓰는 일이 SD 카드에 쓰는 일이 되기 때문이다.
   - 감시 스레드: 주 루프가 WATCHDOG_SEC 이상 멈추면 모터부터 끈다.
   - 카메라가 CAMERA_STALE_SEC 동안 새 사진을 주지 못하면 정지한다.
   - SIGTERM / SIGINT 는 정지 후 종료. SIGHUP(SSH 가 닫힘)은 패드로 조종할 때만 무시한다.
@@ -17,8 +18,10 @@ from __future__ import annotations
 
 import logging
 import os
+import queue
 import select
 import signal
+import stat
 import sys
 import threading
 import time
@@ -101,6 +104,69 @@ def _fd_writable(fd: int) -> bool:
     return bool(p.poll(0))
 
 
+def _is_regular_file(fd: int) -> bool:
+    """fd 가 디스크의 파일인지 (출력을 파일로 돌려 실행했거나 nohup 으로 실행했을 때). 터미널, 파이프는 아니다."""
+    try:
+        return stat.S_ISREG(os.fstat(fd).st_mode)
+    except OSError:
+        return False
+
+
+class _FileConsole:
+    """표준 출력·오류가 디스크의 파일일 때, 그 쓰기를 대신 하는 스레드.
+
+    그때는 상태줄 한 줄을 쓰는 것이 SD 카드에 쓰는 일이다. 파일은 poll 로 물으면 늘 '쓸 수 있다'고 답하지만, SD 카드가 바쁘면
+    write 한 번이 1초 넘게 막힌다. 2026-11-30 보드에서 테스트 중 주 루프가 여기서 1.0초 멈춰 감시 스레드가 비상 정지를 했다
+    (테스트 도구가 화면 출력을 파일로 받고 있었고, 주행 기록이 사진을 디스크에 확정하는 중이었다).
+    주 루프와 로그는 쓸 내용만 넘기고 기다리지 않는다. 밀린 것이 MAX_PENDING 을 넘으면 새 것을 버린다.
+    """
+    MAX_PENDING = 2000
+
+    def __init__(self):
+        self._q: queue.SimpleQueue = queue.SimpleQueue()    # put 은 기다리지 않고, 신호 처리기 안에서 불러도 안전하다
+        self._thread = threading.Thread(target=self._run, name="console-file", daemon=True)
+        self._thread.start()
+
+    def write(self, fd: int, data: bytes) -> None:
+        if self._q.qsize() < self.MAX_PENDING:
+            self._q.put((fd, data))
+
+    def _run(self) -> None:
+        while True:
+            item = self._q.get()
+            if isinstance(item, threading.Event):         # flush() 가 넣은 표시
+                item.set()
+                continue
+            try:
+                os.write(*item)
+            except Exception:                             # 그 사이 닫힌 파일 등: 화면 출력 하나 때문에 이 스레드가 끝나면 안 된다
+                pass
+
+    def flush(self, timeout: float) -> bool:
+        done = threading.Event()
+        self._q.put(done)
+        return done.wait(timeout)
+
+
+_file_console: Optional[_FileConsole] = None
+
+
+def _console_write(fd: int, data: bytes) -> None:
+    """화면(fd)에 쓰되 절대 멈추지 않는다. 터미널·파이프는 받을 자리가 있을 때만 쓰고(없으면 버린다), 파일은 뒤의 스레드에 맡긴다."""
+    global _file_console
+    if _is_regular_file(fd):
+        if _file_console is None:
+            _file_console = _FileConsole()
+        _file_console.write(fd, data)
+    elif _fd_writable(fd):
+        os.write(fd, data)
+
+
+def flush_console(timeout: float = 1.0) -> bool:
+    """파일로 받고 있는 화면 출력이 다 쓰일 때까지 기다린다 (프로그램을 끝낼 때만 부른다). 시간 안에 끝났으면 True."""
+    return _file_console is None or _file_console.flush(timeout)
+
+
 class DroppingStderrHandler(logging.Handler):
     """화면(stderr)용 로그 핸들러. 쓸 수 없으면 그 줄을 버린다.
 
@@ -122,8 +188,7 @@ class DroppingStderrHandler(logging.Handler):
             # 터미널이면 줄 맨 앞으로 가서 그 줄을 지우고 쓴다. 같은 줄에 상태줄이 그려져 있어, 그대로 쓰면 경고가
             # 상태줄 뒤에 붙어 나온다 (2026-11-24 실차 시험). 상태줄은 다음 주기에 아랫줄에 다시 그려진다.
             data = (("\r\x1b[K" + text + "\r\n") if self._tty else (text + "\n")).encode(errors="replace")
-            if _fd_writable(self.fd):
-                os.write(self.fd, data)
+            _console_write(self.fd, data)
         except Exception:                                 # 로그 때문에 주행이 영향을 받으면 안 된다
             pass
 
@@ -140,9 +205,7 @@ def _safe_write(text: str) -> None:
     except (AttributeError, ValueError, OSError):
         return
     try:
-        if not _fd_writable(fd):
-            return                                        # 아무도 읽지 않는 터미널: 상태줄을 버린다
-        os.write(fd, text.encode(errors="replace"))
+        _console_write(fd, text.encode(errors="replace"))   # 아무도 읽지 않는 터미널이면 버리고, 파일이면 뒤의 스레드에 맡긴다
     except (OSError, ValueError):                         # EIO/EPIPE: 터미널이 아예 사라짐
         pass
 
@@ -445,3 +508,4 @@ class DriveApp:
     def close(self) -> None:
         self._release_resources()
         _safe_write("\r\n")
+        flush_console()                         # 출력을 파일로 받고 있었다면 마저 내보낸다 (차는 이미 서 있다)
